@@ -3,6 +3,7 @@
 
 from datetime import datetime
 import json
+import logging
 import re
 
 import requests
@@ -15,6 +16,10 @@ MAX_BLOCKS_PER_MESSAGE = 50
 MAX_PAYLOAD_SIZE_BYTES = 38000  # ~40KB limit, with safety margin
 MAX_TEXT_LENGTH = 2900  # Slack text block limit is 3000, with margin
 MAX_HEADER_LENGTH = 145  # Slack header limit is 150, with margin
+
+# INLABS returns no title for content outside a publication (e.g. tables), and
+# Slack rejects the whole message if any text block is empty
+UNTITLED_TEXT = "Sem título"
 
 
 class SlackSender(ISender):
@@ -85,7 +90,7 @@ class SlackSender(ISender):
         ]
 
     def _add_block(self, item):
-        title = _truncate_text(item["title"], MAX_TEXT_LENGTH)
+        title = _truncate_text(_title_or_default(item["title"]), MAX_TEXT_LENGTH)
         abstract = _truncate_text(item["abstract"], MAX_TEXT_LENGTH)
         self.blocks += [
             {"type": "section", "text": {"type": "mrkdwn", "text": title}},
@@ -123,6 +128,13 @@ class SlackSender(ISender):
         for chunk in chunks:
             data = {"blocks": chunk}
             result = requests.post(self.webhook_url, json=data)
+            if not result.ok:
+                # The body holds the actual reason (e.g. "invalid_blocks")
+                logging.error(
+                    "Slack rejected the message: %s %s",
+                    result.status_code,
+                    result.text,
+                )
             result.raise_for_status()
 
     def _split_blocks_into_chunks(self) -> list:
@@ -174,6 +186,13 @@ def _remove_html_tags(text):
     clean = re.compile("<.*?>")
     # Substitute HTML tags with an empty string
     return re.sub(clean, "", text)
+
+
+def _title_or_default(title: str | None) -> str:
+    """Return the title, or a default text if it is missing or blank."""
+    if not title or not title.strip():
+        return UNTITLED_TEXT
+    return title
 
 
 def _truncate_text(text: str, max_length: int) -> str:
