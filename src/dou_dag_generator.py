@@ -10,12 +10,12 @@ TODO:
 import ast
 import logging
 import os
+import re
 import sys
 import textwrap
 from datetime import datetime, timedelta, date
 from typing import Dict, List, Optional, Union
 from functools import reduce
-import json
 
 import pandas as pd
 from airflow import DAG, Dataset
@@ -25,7 +25,7 @@ from airflow.hooks.base import BaseHook
 from airflow.operators.empty import EmptyOperator
 from airflow.operators.python import BranchPythonOperator, PythonOperator
 from airflow.providers.postgres.hooks.postgres import PostgresHook
-from airflow.providers.slack.notifications.slack import SlackNotifier
+from airflow.providers.slack.notifications.slack_webhook import SlackWebhookNotifier
 from airflow.timetables.datasets import DatasetOrTimeSchedule
 from airflow.timetables.trigger import CronTriggerTimetable
 
@@ -45,6 +45,18 @@ from airflow.utils.email import send_email
 from airflow.models import Variable
 
 SearchResult = Dict[str, Dict[str, Dict[str, List[dict]]]]
+
+# Database errors include the full SQL query, which can be too long for Slack
+MAX_EXCEPTION_LENGTH = 1000
+SLACK_WEBHOOK_TOKEN_REGEX = re.compile(r"(hooks\.slack\.com/services/)\S+")
+
+
+def _summarize_exception(exception: Optional[BaseException]) -> str:
+    """Mask Slack webhook tokens and truncate the exception message."""
+    message = SLACK_WEBHOOK_TOKEN_REGEX.sub(r"\1***", str(exception))
+    if len(message) <= MAX_EXCEPTION_LENGTH:
+        return message
+    return f"{message[:MAX_EXCEPTION_LENGTH]}..."
 
 
 def merge_results(*dicts: SearchResult) -> SearchResult:
@@ -185,20 +197,17 @@ class DouDigestDagGenerator:
 
             # Tenta enviar notificação via Slack (se disponível)
             try:
-                conn = BaseHook.get_connection(self.SLACK_CONN_ID)
-                description = json.loads(conn.description)
-                slack_notifier = SlackNotifier(
-                    slack_conn_id=self.SLACK_CONN_ID,
+                slack_notifier = SlackWebhookNotifier(
+                    slack_webhook_conn_id=self.SLACK_CONN_ID,
                     text=(
                         ":bomb: *Falha na DAG*"
                         f"\n*DAG:* `{dag_run.dag_id}`"
                         f"\n*Task:* `{task_instance.task_id}`"
                         f"\n*State:* `{task_instance.state}`"
                         f"\n*Data de execução:* {dag_run.execution_date.strftime('%d/%m/%Y %H:%M') if dag_run.execution_date else 'N/A'}"
-                        f"\n*Exception:* {exception}"
+                        f"\n*Exception:* {_summarize_exception(exception)}"
                         f"\n*Log:* <{task_instance.log_url}|Ver log completo>"
                     ),
-                    channel=description["channel"],
                 )
                 slack_notifier.notify(context)
             except Exception as e:
